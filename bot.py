@@ -19,10 +19,7 @@ ADMIN_ID = 741083630
 SLOTS = ["16:00", "18:00", "20:00"]
 MAX_PER_SLOT = 5
 
-# bookings[slot] = list of {"user_id": int, "name": str, "plot": str}
 bookings = {slot: [] for slot in SLOTS}
-
-# user_data[user_id] = {"plot": str, "name": str}  — после авторизации
 users = {}
 
 reminder_enabled = False
@@ -38,7 +35,6 @@ def is_admin(user_id: int) -> bool:
 
 
 def find_booking_by_plot(plot: str):
-    """Ищем запись по номеру участка. Возвращает (slot, booking) или (None, None)."""
     for slot, people in bookings.items():
         for p in people:
             if p["plot"] == plot:
@@ -180,7 +176,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if uid in users:
-        # уже авторизован
         u = users[uid]
         slot, _ = find_booking_by_plot(u["plot"])
         if slot:
@@ -337,7 +332,6 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
 
         if is_admin(uid):
-            # админ может записать другого
             context.user_data["admin_slot"] = slot
             context.user_data["admin_step"] = "plot"
             await query.edit_message_text(
@@ -349,7 +343,6 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         u = users[uid]
         plot = u["plot"]
         name = u["name"]
-        # проверка: нет ли уже записи на этот участок
         old_slot, _ = find_booking_by_plot(plot)
         if old_slot:
             await query.edit_message_text(
@@ -369,14 +362,12 @@ async def cancel_yes_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     await query.answer()
     uid = query.from_user.id
-    slot = query.data.split(":", 1)[1]
 
     u = users.get(uid)
     if not u:
         await query.edit_message_text("У вас нет авторизации.")
         return
 
-    # ищем запись по участку (не по user_id — важно для записей от админа)
     old_slot, booking = find_booking_by_plot(u["plot"])
     if not old_slot:
         await query.edit_message_text("У вас нет записи.")
@@ -430,40 +421,37 @@ async def resched_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
-    # 1) авторизация: шаг участок
     if context.user_data.get("auth_step") == "plot":
         await handle_auth_plot(update, context)
         return
 
-    # 2) авторизация: шаг имя
     if context.user_data.get("auth_step") == "name":
         await handle_auth_name(update, context)
         return
 
-    # 3) админ записывает другого — шаг 2: имя
+    # админ записывает другого — шаг 2: имя
     if context.user_data.get("admin_step") == "name":
         slot = context.user_data["admin_slot"]
         plot = context.user_data["admin_plot"]
         name = update.message.text.strip() or "без имени"
         bookings[slot].append({"user_id": -1, "name": name, "plot": plot})
-        context.user_data.pop("admin_slot", None)
-        context.user_data.pop("admin_plot", None)
-        context.user_data.pop("admin_step", None)
+        for k in ("admin_slot", "admin_plot", "admin_step", "waiting_date", "slot"):
+            context.user_data.pop(k, None)
         await update.message.reply_text(
-            f"✅ Записан уч. {plot} — {name} на {slot}\n\n👑 Админ-меню:",
+            f"✅ Записан уч. {plot} — {name} на {slot}",
             reply_markup=admin_keyboard()
         )
         return
 
-    # 4) админ записывает другого — шаг 1: участок
+    # админ записывает другого — шаг 1: участок
     if context.user_data.get("admin_step") == "plot":
         slot = context.user_data["admin_slot"]
         plot = update.message.text.strip()
         if len(bookings[slot]) >= MAX_PER_SLOT:
-            context.user_data.pop("admin_slot", None)
-            context.user_data.pop("admin_step", None)
+            for k in ("admin_slot", "admin_plot", "admin_step", "waiting_date", "slot"):
+                context.user_data.pop(k, None)
             await update.message.reply_text(
-                "❌ Мест нет, выберите другое время\n\n👑 Админ-меню:",
+                "❌ Мест нет, выберите другое время",
                 reply_markup=admin_keyboard()
             )
             return
@@ -472,7 +460,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Теперь введите имя человека:")
         return
 
-    # 5) админ вводит дату
+    # админ вводит дату
     if context.user_data.get("waiting_date"):
         if not is_admin(uid):
             context.user_data["waiting_date"] = False
@@ -487,7 +475,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reminder_date = text
             context.user_data["waiting_date"] = False
             await update.message.reply_text(
-                f"✅ Дата напоминания: {reminder_date}\n\n👑 Админ-меню:",
+                f"✅ Дата напоминания: {reminder_date}",
                 reply_markup=admin_keyboard()
             )
             return
