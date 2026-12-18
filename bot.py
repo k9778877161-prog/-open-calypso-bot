@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import logging
 from datetime import time as dtime, datetime, timezone
 
@@ -19,6 +20,36 @@ ADMIN_ID = 741083630
 SLOTS = ["16:00", "18:00", "20:00"]
 MAX_PER_SLOT = 5
 
+DB_PATH = os.environ.get("DB_PATH", "bot_data.db")
+
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+conn.row_factory = sqlite3.Row
+cur = conn.cursor()
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS bookings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slot TEXT NOT NULL,
+    plot TEXT NOT NULL,
+    name TEXT NOT NULL,
+    user_id INTEGER NOT NULL
+)
+""")
+cur.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    plot TEXT NOT NULL,
+    name TEXT NOT NULL
+)
+""")
+cur.execute("""
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+)
+""")
+conn.commit()
+
 bookings = {slot: [] for slot in SLOTS}
 users = {}
 
@@ -30,8 +61,77 @@ booking_enabled = True
 CLOSED_TEXT = "⛔ Запись временно недоступна, попробуйте позже."
 
 
-def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
+def load_all():
+    global reminder_enabled, reminder_date, booking_enabled
+    for slot in SLOTS:
+        bookings[slot] = []
+    users.clear()
+    for row in cur.execute("SELECT slot, plot, name, user_id FROM bookings ORDER BY id"):
+        if row["slot"] in bookings:
+            bookings[row["slot"]].append({
+                "plot": row["plot"],
+                "name": row["name"],
+                "user_id": row["user_id"],
+            })
+    for row in cur.execute("SELECT user_id, plot, name FROM users"):
+        users[row["user_id"]] = {"plot": row["plot"], "name": row["name"]}
+    rows = {r["key"]: r["value"] for r in cur.execute("SELECT key, value FROM settings")}
+    reminder_enabled = rows.get("reminder_enabled", "0") == "1"
+    reminder_date = rows.get("reminder_date") or None
+    booking_enabled = rows.get("booking_enabled", "1") == "1"
+
+
+def save_setting(key: str, value: str):
+    cur.execute(
+        "INSERT INTO settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value)
+    )
+    conn.commit()
+
+
+def db_add_booking(slot: str, plot: str, name: str, user_id: int):
+    cur.execute(
+        "INSERT INTO bookings(slot, plot, name, user_id) VALUES(?, ?, ?, ?)",
+        (slot, plot, name, user_id)
+    )
+    conn.commit()
+
+
+def db_delete_booking(slot: str, plot: str):
+    cur.execute("DELETE FROM bookings WHERE slot=? AND plot=?", (slot, plot))
+    conn.commit()
+
+
+def db_update_booking_slot(plot: str, new_slot: str):
+    cur.execute("UPDATE bookings SET slot=? WHERE plot=?", (new_slot, plot))
+    conn.commit()
+
+
+def db_save_user(user_id: int, plot: str, name: str):
+    cur.execute(
+        "INSERT INTO users(user_id, plot, name) VALUES(?, ?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET plot=excluded.plot, name=excluded.name",
+        (user_id, plot, name)
+    )
+    conn.commit()
+
+
+def db_delete_booking_by_index(slot: str, idx: int):
+    rows = list(cur.execute("SELECT id, plot FROM bookings WHERE slot=? ORDER BY id", (slot,)))
+    if 0 <= idx < len(rows):
+        row = rows[idx]
+        cur.execute("DELETE FROM bookings WHERE id=?", (row["id"],))
+        conn.commit()
+        return row["plot"]
+    return None
+
+
+def db_clear_all_bookings():
+    cur.execute("DELETE FROM bookings")
+    conn.commit()
+    for slot in SLOTS:
+        bookings[slot] = []
 
 
 def find_booking_by_plot(plot: str):
@@ -40,6 +140,10 @@ def find_booking_by_plot(plot: str):
             if p["plot"] == plot:
                 return slot, p
     return None, None
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id == ADMIN_ID
 
 
 def user_label(uid: int) -> str:
@@ -118,6 +222,14 @@ def admin_keyboard():
         [InlineKeyboardButton(f"Напоминание: {status}", callback_data="adm:toggle")],
         [InlineKeyboardButton(f"Дата: {date_str}", callback_data="adm:date")],
         [InlineKeyboardButton("📋 Отчёт по записям", callback_data="adm:report")],
+        [InlineKeyboardButton("🧹 Очистить все записи", callback_data="adm:clear_all")],
+    ])
+
+
+def clear_confirm_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Да, очистить всё", callback_data="adm:clear_yes")],
+        [InlineKeyboardButton("⬅️ Нет, назад", callback_data="adm:menu")],
     ])
 
 
@@ -212,6 +324,7 @@ async def handle_auth_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     plot = context.user_data.pop("auth_plot")
     context.user_data.pop("auth_step", None)
     users[uid] = {"plot": plot, "name": name}
+    db_save_user(uid, plot, name)
 
     slot, _ = find_booking_by_plot(plot)
     if slot:
@@ -352,6 +465,7 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
 
         bookings[slot].append({"user_id": uid, "name": name, "plot": plot})
+        db_add_booking(slot, plot, name, uid)
         await query.edit_message_text(
             f"✅ Записано: {slot}, уч. {plot} ({name})",
             reply_markup=back_keyboard("menu:main")
@@ -374,6 +488,7 @@ async def cancel_yes_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     bookings[old_slot] = [p for p in bookings[old_slot] if p["plot"] != u["plot"]]
+    db_delete_booking(old_slot, u["plot"])
     await query.edit_message_text(
         f"✅ Запись на {old_slot} отменена.",
         reply_markup=back_keyboard("menu:main")
@@ -410,6 +525,7 @@ async def resched_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     bookings[old_slot] = [p for p in bookings[old_slot] if p["plot"] != u["plot"]]
     bookings[new_slot].append(booking)
+    db_update_booking_slot(u["plot"], new_slot)
     await query.edit_message_text(
         f"✅ Запись перенесена на {new_slot}.",
         reply_markup=back_keyboard("menu:main")
@@ -429,12 +545,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_auth_name(update, context)
         return
 
-    # админ записывает другого — шаг 2: имя
     if context.user_data.get("admin_step") == "name":
         slot = context.user_data["admin_slot"]
         plot = context.user_data["admin_plot"]
         name = update.message.text.strip() or "без имени"
         bookings[slot].append({"user_id": -1, "name": name, "plot": plot})
+        db_add_booking(slot, plot, name, -1)
         for k in ("admin_slot", "admin_plot", "admin_step", "waiting_date", "slot"):
             context.user_data.pop(k, None)
         await update.message.reply_text(
@@ -443,7 +559,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # админ записывает другого — шаг 1: участок
     if context.user_data.get("admin_step") == "plot":
         slot = context.user_data["admin_slot"]
         plot = update.message.text.strip()
@@ -460,7 +575,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Теперь введите имя человека:")
         return
 
-    # админ вводит дату
     if context.user_data.get("waiting_date"):
         if not is_admin(uid):
             context.user_data["waiting_date"] = False
@@ -474,6 +588,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             global reminder_date
             reminder_date = text
             context.user_data["waiting_date"] = False
+            save_setting("reminder_date", text)
             await update.message.reply_text(
                 f"✅ Дата напоминания: {reminder_date}",
                 reply_markup=admin_keyboard()
@@ -517,6 +632,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif data == "adm:booking":
             booking_enabled = not booking_enabled
+            save_setting("booking_enabled", "1" if booking_enabled else "0")
             await query.answer("Запись открыта" if booking_enabled else "Запись закрыта")
             await query.edit_message_reply_markup(reply_markup=admin_keyboard())
 
@@ -574,6 +690,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             idx = int(idx_str)
             if 0 <= idx < len(bookings[slot]):
                 removed = bookings[slot].pop(idx)
+                db_delete_booking_by_index(slot, idx)
                 await query.answer(f"Запись уч. {removed['plot']} отменена")
             else:
                 await query.answer("Запись уже не найдена", show_alert=True)
@@ -593,6 +710,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif data == "adm:toggle":
             reminder_enabled = not reminder_enabled
+            save_setting("reminder_enabled", "1" if reminder_enabled else "0")
             await query.answer("Напоминание включено" if reminder_enabled else "Напоминание выключено")
             await query.edit_message_reply_markup(reply_markup=admin_keyboard())
 
@@ -613,6 +731,21 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 for p in people:
                     lines.append(f"  • уч. {p['plot']} — {p['name']}")
             await query.message.reply_text("\n".join(lines), reply_markup=back_keyboard("adm:menu"))
+
+        elif data == "adm:clear_all":
+            await query.answer()
+            await query.edit_message_text(
+                "⚠️ Вы уверены, что хотите удалить ВСЕ записи?\nЭто действие нельзя отменить.",
+                reply_markup=clear_confirm_keyboard()
+            )
+
+        elif data == "adm:clear_yes":
+            await query.answer()
+            db_clear_all_bookings()
+            await query.edit_message_text(
+                "🧹 Все записи очищены.\n\n👑 Админ-меню:",
+                reply_markup=admin_keyboard()
+            )
 
     except Exception as e:
         logging.exception(f"Ошибка в admin_callback ({data}): {e}")
@@ -650,6 +783,8 @@ async def send_reminders(context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    load_all()
+
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
