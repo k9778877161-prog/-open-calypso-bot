@@ -46,17 +46,17 @@ def main_menu_keyboard():
 
 
 def slots_keyboard():
+    """Все слоты кликабельны. Заполненные открываются на просмотр."""
     buttons = []
     for slot in SLOTS:
         people = bookings[slot]
         free = MAX_PER_SLOT - len(people)
         if free <= 0:
-            label = f"❌ {slot} — мест нет"
-            cb = f"full:{slot}"
+            label = f"🔒 {slot} — мест нет ({len(people)}/{MAX_PER_SLOT})"
         else:
             label = f"{slot} — свободно {free}/{MAX_PER_SLOT}"
-            cb = f"view:{slot}"
-        buttons.append([InlineKeyboardButton(label, callback_data=cb)])
+        # всегда view:, чтобы можно было посмотреть участников
+        buttons.append([InlineKeyboardButton(label, callback_data=f"view:{slot}")])
     buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="menu:main")])
     return InlineKeyboardMarkup(buttons)
 
@@ -84,7 +84,7 @@ def reschedule_keyboard(current_slot: str):
         people = bookings[slot]
         free = MAX_PER_SLOT - len(people)
         if free <= 0:
-            label = f"❌ {slot} — мест нет"
+            label = f"🔒 {slot} — мест нет ({len(people)}/{MAX_PER_SLOT})"
             cb = f"resched_full:{slot}"
         else:
             label = f"{slot} — свободно {free}/{MAX_PER_SLOT}"
@@ -140,6 +140,7 @@ def admin_cancel_slots_keyboard():
 
 
 def admin_cancel_people_keyboard(slot: str):
+    """callback: adm_del:<slot>:<idx>; slot может содержать ':'."""
     buttons = []
     for i, p in enumerate(bookings[slot]):
         buttons.append([InlineKeyboardButton(
@@ -230,10 +231,6 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer()
     data = query.data
     uid = query.from_user.id
-
-    if data.startswith("full:"):
-        await query.answer("На это время мест нет", show_alert=True)
-        return
 
     if data.startswith("view:"):
         slot = data.split(":", 1)[1]
@@ -333,7 +330,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("admin_slot", None)
         context.user_data.pop("admin_plot", None)
         context.user_data.pop("admin_step", None)
-        await update.message.reply_text(f"✅ Записан уч. {plot} — {name} на {slot}")
+        await update.message.reply_text(
+            f"✅ Записан уч. {plot} — {name} на {slot}\n\n👑 Админ-меню:",
+            reply_markup=admin_keyboard()
+        )
         return
 
     # 2) админ записывает другого — шаг 1: участок
@@ -343,7 +343,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(bookings[slot]) >= MAX_PER_SLOT:
             context.user_data.pop("admin_slot", None)
             context.user_data.pop("admin_step", None)
-            await update.message.reply_text("❌ Мест нет, выберите другое время")
+            await update.message.reply_text(
+                "❌ Мест нет, выберите другое время\n\n👑 Админ-меню:",
+                reply_markup=admin_keyboard()
+            )
             return
         context.user_data["admin_plot"] = plot
         context.user_data["admin_step"] = "name"
@@ -364,7 +367,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             global reminder_date
             reminder_date = text
             context.user_data["waiting_date"] = False
-            await update.message.reply_text(f"✅ Дата напоминания: {reminder_date}")
+            await update.message.reply_text(
+                f"✅ Дата напоминания: {reminder_date}\n\n👑 Админ-меню:",
+                reply_markup=admin_keyboard()
+            )
             return
 
     # 4) обычный ввод номера участка
@@ -484,12 +490,10 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         elif data.startswith("adm_del:"):
-            parts = data.split(":")
-            if len(parts) < 3:
-                await query.answer("Некорректная кнопка", show_alert=True)
-                return
-            slot = parts[1]
-            idx = int(parts[2])
+            # формат: adm_del:<slot>:<idx>, где slot может содержать ':'
+            rest = data[len("adm_del:"):]
+            slot, idx_str = rest.rsplit(":", 1)
+            idx = int(idx_str)
             if 0 <= idx < len(bookings[slot]):
                 removed = bookings[slot].pop(idx)
                 if removed["user_id"] != -1 and user_slot.get(removed["user_id"]) == slot:
@@ -576,7 +580,7 @@ def main():
     app.add_handler(CommandHandler("admin", admin_report))
 
     app.add_handler(CallbackQueryHandler(menu_callback, pattern="^menu:"))
-    app.add_handler(CallbackQueryHandler(slot_view_callback, pattern="^(view:|book:|full:)"))
+    app.add_handler(CallbackQueryHandler(slot_view_callback, pattern="^(view:|book:)"))
     app.add_handler(CallbackQueryHandler(cancel_yes_callback, pattern="^cancel_yes:"))
     app.add_handler(CallbackQueryHandler(resched_callback, pattern="^(resched:|resched_full:)"))
     app.add_handler(CallbackQueryHandler(admin_callback, pattern="^adm"))
