@@ -16,18 +16,20 @@ if not TOKEN:
 
 ADMIN_ID = 741083630
 
-# Времена записи
 SLOTS = ["16:00", "18:00", "20:00"]
 MAX_PER_SLOT = 5
 
-# bookings[slot] = list of {"user_id": int, "name": str, "plot": str}
 bookings = {slot: [] for slot in SLOTS}
-# user_slot[user_id] = slot
 user_slot = {}
 
 reminder_enabled = False
 reminder_date = None
 reminder_sent_on = None
+
+# Запись для пользователей (по умолчанию открыта)
+booking_enabled = True
+
+CLOSED_TEXT = "⛔ Запись временно недоступна, попробуйте позже."
 
 
 def is_admin(user_id: int) -> bool:
@@ -87,7 +89,7 @@ def reschedule_keyboard(current_slot: str):
         free = MAX_PER_SLOT - len(people)
         if free <= 0:
             label = f"❌ {slot} — мест нет"
-            cb = f"full:{slot}"
+            cb = f"resched_full:{slot}"
         else:
             label = f"{slot} — свободно {free}/{MAX_PER_SLOT}"
             cb = f"resched:{slot}"
@@ -99,7 +101,9 @@ def reschedule_keyboard(current_slot: str):
 def admin_keyboard():
     status = "включено" if reminder_enabled else "выключено"
     date_str = reminder_date if reminder_date else "не задана"
+    book_status = "открыта" if booking_enabled else "закрыта"
     kb = [
+        [InlineKeyboardButton(f"Запись: {book_status}", callback_data="adm:booking")],
         [InlineKeyboardButton(f"Напоминание: {status}", callback_data="adm:toggle")],
         [InlineKeyboardButton(f"Дата: {date_str}", callback_data="adm:date")],
         [InlineKeyboardButton("📋 Отчёт по записям", callback_data="adm:report")],
@@ -120,7 +124,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ---------- меню / callback-и ----------
+# ---------- меню пользователя ----------
 
 async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -135,10 +139,13 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "menu:book":
-        await query.edit_message_text(
-            "⏰ Выберите время:",
-            reply_markup=slots_keyboard()
-        )
+        if not booking_enabled and not is_admin(uid):
+            await query.edit_message_text(
+                CLOSED_TEXT,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="menu:main")]])
+            )
+            return
+        await query.edit_message_text("⏰ Выберите время:", reply_markup=slots_keyboard())
 
     elif data == "menu:my":
         slot = user_slot.get(uid)
@@ -171,6 +178,12 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "menu:reschedule":
+        if not booking_enabled and not is_admin(uid):
+            await query.edit_message_text(
+                CLOSED_TEXT,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="menu:main")]])
+            )
+            return
         slot = user_slot.get(uid)
         if not slot:
             await query.edit_message_text(
@@ -188,6 +201,7 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     query = update.callback_query
     await query.answer()
     data = query.data
+    uid = query.from_user.id
 
     if data.startswith("full:"):
         await query.answer("На это время мест нет", show_alert=True)
@@ -207,6 +221,12 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.edit_message_text("\n".join(lines), reply_markup=slot_view_keyboard(slot))
 
     elif data.startswith("book:"):
+        if not booking_enabled and not is_admin(uid):
+            await query.edit_message_text(
+                CLOSED_TEXT,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="menu:main")]])
+            )
+            return
         slot = data.split(":", 1)[1]
         if len(bookings[slot]) >= MAX_PER_SLOT:
             await query.answer("На это время мест нет", show_alert=True)
@@ -235,12 +255,20 @@ async def resched_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     uid = query.from_user.id
+    data = query.data
 
-    if query.data.startswith("full:"):
+    if data.startswith("resched_full:"):
         await query.answer("На это время мест нет", show_alert=True)
         return
 
-    new_slot = query.data.split(":", 1)[1]
+    if not booking_enabled and not is_admin(uid):
+        await query.edit_message_text(
+            CLOSED_TEXT,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="menu:main")]])
+        )
+        return
+
+    new_slot = data.split(":", 1)[1]
     old_slot = user_slot.get(uid)
     if not old_slot:
         await query.edit_message_text("У вас нет активной записи.")
@@ -263,12 +291,11 @@ async def resched_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ---------- ввод номера участка ----------
+# ---------- текст ----------
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
-    # админ вводит дату
     if context.user_data.get("waiting_date"):
         if not is_admin(uid):
             context.user_data["waiting_date"] = False
@@ -289,6 +316,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not slot:
         await update.message.reply_text("Сначала выберите время через /start")
         return
+
+    if not booking_enabled and not is_admin(uid):
+        context.user_data["slot"] = None
+        await update.message.reply_text(CLOSED_TEXT)
+        return
+
     plot = update.message.text.strip()
 
     if len(bookings[slot]) >= MAX_PER_SLOT:
@@ -333,9 +366,14 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     data = query.data
-    global reminder_enabled, reminder_date
+    global reminder_enabled, reminder_date, booking_enabled
 
-    if data == "adm:toggle":
+    if data == "adm:booking":
+        booking_enabled = not booking_enabled
+        await query.answer("Запись открыта" if booking_enabled else "Запись закрыта")
+        await query.edit_message_reply_markup(reply_markup=admin_keyboard())
+
+    elif data == "adm:toggle":
         reminder_enabled = not reminder_enabled
         await query.answer("Напоминание включено" if reminder_enabled else "Напоминание выключено")
         await query.edit_message_reply_markup(reply_markup=admin_keyboard())
@@ -395,7 +433,7 @@ def main():
     app.add_handler(CallbackQueryHandler(menu_callback, pattern="^menu:"))
     app.add_handler(CallbackQueryHandler(slot_view_callback, pattern="^(view:|book:|full:)"))
     app.add_handler(CallbackQueryHandler(cancel_yes_callback, pattern="^cancel_yes:"))
-    app.add_handler(CallbackQueryHandler(resched_callback, pattern="^(resched:|full:)"))
+    app.add_handler(CallbackQueryHandler(resched_callback, pattern="^(resched:|resched_full:)"))
     app.add_handler(CallbackQueryHandler(admin_callback, pattern="^adm:"))
 
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
