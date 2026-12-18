@@ -14,31 +14,30 @@ TOKEN = os.environ.get("BOT_TOKEN")
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN не задан в переменных окружения")
 
-ADMIN_ID = int(os.environ["ADMIN_ID"]) if os.environ.get("ADMIN_ID") else None
+ADMIN_ID = 741083630
 
 SLOTS = ["10:00–10:30", "10:30–11:00", "11:00–11:30", "11:30–12:00",
          "12:00–12:30", "12:30–13:00"]
-MAX_PER_SLOT = 3
+MAX_PER_SLOT = 5
 
 bookings = {slot: [] for slot in SLOTS}
 user_slot = {}
 
-# Настройки напоминания (по умолчанию выключено)
 reminder_enabled = False
-reminder_date = None  # "ДД.ММ.ГГГГ"
+reminder_date = None
 reminder_sent_on = None
 
 
 def is_admin(user_id: int) -> bool:
-    return ADMIN_ID is not None and user_id == ADMIN_ID
+    return user_id == ADMIN_ID
 
 
 def slot_status(slot: str) -> str:
     people = bookings[slot]
     if not people:
-        return "свободно"
+        return f"свободно 0/{MAX_PER_SLOT}"
     plots = ", ".join(p["plot"] for p in people)
-    return f"{len(people)}/{MAX_PER_SLOT} (уч. {plots})"
+    return f"занято {len(people)}/{MAX_PER_SLOT}: уч. {plots}"
 
 
 def slots_keyboard():
@@ -46,7 +45,7 @@ def slots_keyboard():
     for slot in SLOTS:
         people = bookings[slot]
         if len(people) >= MAX_PER_SLOT:
-            label = f"❌ {slot} — заполнено"
+            label = f"❌ {slot} — заполнено {len(people)}/{MAX_PER_SLOT}"
             cb = "full"
         else:
             label = f"{slot} — {slot_status(slot)}"
@@ -65,8 +64,6 @@ def admin_keyboard():
     ]
     return InlineKeyboardMarkup(kb)
 
-
-# ---------- пользовательские хендлеры ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -90,17 +87,18 @@ async def choose_slot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     slot = data.split(":", 1)[1]
     people = bookings[slot]
+
     if len(people) >= MAX_PER_SLOT:
         await query.edit_message_text("❌ Это время уже заполнено. Выберите другое /start")
         return
 
-    lines = [f"⏰ {slot}"]
+    lines = [f"⏰ {slot} — {slot_status(slot)}"]
     if people:
-        lines.append("Уже записаны:")
+        lines.append("\nУже записаны:")
         for p in people:
             lines.append(f"• уч. {p['plot']}")
     else:
-        lines.append("Пока никто не записан.")
+        lines.append("\nПока никто не записан.")
     lines.append("\nВведите номер участка:")
 
     context.user_data["slot"] = slot
@@ -141,8 +139,6 @@ async def reschedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
     del user_slot[uid]
     await update.message.reply_text("Выберите новое время:", reply_markup=slots_keyboard())
 
-
-# ---------- админские хендлеры ----------
 
 async def admin_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -189,12 +185,9 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("\n".join(lines))
 
 
-# ---------- единый текстовый хендлер ----------
-
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
-    # 1) Ввод даты админом
     if context.user_data.get("waiting_date"):
         if not is_admin(uid):
             context.user_data["waiting_date"] = False
@@ -211,7 +204,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"✅ Дата напоминания: {reminder_date}")
             return
 
-    # 2) Ввод номера участка
     slot = context.user_data.get("slot")
     if not slot:
         await update.message.reply_text("Сначала выберите время через /start")
@@ -241,8 +233,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Записано: {slot}, участок {plot}")
 
 
-# ---------- напоминание ----------
-
 async def send_reminders(context: ContextTypes.DEFAULT_TYPE):
     global reminder_sent_on
     if not reminder_enabled or not reminder_date:
@@ -256,7 +246,6 @@ async def send_reminders(context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         return
 
-    # отправляем накануне указанной даты
     if (target_date - now.date()).days != 1:
         return
 
