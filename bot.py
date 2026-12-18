@@ -19,8 +19,11 @@ ADMIN_ID = 741083630
 SLOTS = ["16:00", "18:00", "20:00"]
 MAX_PER_SLOT = 5
 
+# bookings[slot] = list of {"user_id": int, "name": str, "plot": str}
 bookings = {slot: [] for slot in SLOTS}
-user_slot = {}
+
+# user_data[user_id] = {"plot": str, "name": str}  — после авторизации
+users = {}
 
 reminder_enabled = False
 reminder_date = None
@@ -32,6 +35,22 @@ CLOSED_TEXT = "⛔ Запись временно недоступна, попр�
 
 def is_admin(user_id: int) -> bool:
     return user_id == ADMIN_ID
+
+
+def find_booking_by_plot(plot: str):
+    """Ищем запись по номеру участка. Возвращает (slot, booking) или (None, None)."""
+    for slot, people in bookings.items():
+        for p in people:
+            if p["plot"] == plot:
+                return slot, p
+    return None, None
+
+
+def user_label(uid: int) -> str:
+    u = users.get(uid)
+    if not u:
+        return "пользователь"
+    return f"уч. {u['plot']} ({u['name']})"
 
 
 # ---------- клавиатуры ----------
@@ -46,16 +65,14 @@ def main_menu_keyboard():
 
 
 def slots_keyboard():
-    """Все слоты кликабельны. Заполненные открываются на просмотр."""
     buttons = []
     for slot in SLOTS:
         people = bookings[slot]
         free = MAX_PER_SLOT - len(people)
         if free <= 0:
-            label = f"🔒 {slot} — мест нет ({len(people)}/{MAX_PER_SLOT})"
+            label = f"🔒 {slot} — мест нет (0/{MAX_PER_SLOT})"
         else:
             label = f"{slot} — свободно {free}/{MAX_PER_SLOT}"
-        # всегда view:, чтобы можно было посмотреть участников
         buttons.append([InlineKeyboardButton(label, callback_data=f"view:{slot}")])
     buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="menu:main")])
     return InlineKeyboardMarkup(buttons)
@@ -84,7 +101,7 @@ def reschedule_keyboard(current_slot: str):
         people = bookings[slot]
         free = MAX_PER_SLOT - len(people)
         if free <= 0:
-            label = f"🔒 {slot} — мест нет ({len(people)}/{MAX_PER_SLOT})"
+            label = f"🔒 {slot} — мест нет (0/{MAX_PER_SLOT})"
             cb = f"resched_full:{slot}"
         else:
             label = f"{slot} — свободно {free}/{MAX_PER_SLOT}"
@@ -140,7 +157,6 @@ def admin_cancel_slots_keyboard():
 
 
 def admin_cancel_people_keyboard(slot: str):
-    """callback: adm_del:<slot>:<idx>; slot может содержать ':'."""
     buttons = []
     for i, p in enumerate(bookings[slot]):
         buttons.append([InlineKeyboardButton(
@@ -155,17 +171,66 @@ def back_keyboard(back_cb: str):
     return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data=back_cb)]])
 
 
-# ---------- /start ----------
+# ---------- авторизация ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_admin(uid):
         await update.message.reply_text("👑 Админ-меню:", reply_markup=admin_keyboard())
         return
-    await update.message.reply_text(
-        "🏡 День открытых дверей\n\nВыберите действие:",
-        reply_markup=main_menu_keyboard()
-    )
+
+    if uid in users:
+        # уже авторизован
+        u = users[uid]
+        slot, _ = find_booking_by_plot(u["plot"])
+        if slot:
+            date_str = reminder_date if reminder_date else "дата не указана"
+            await update.message.reply_text(
+                f"👋 Вы уже авторизованы как {user_label(uid)}.\n\n"
+                f"📌 Ваша запись: {date_str}, {slot}\n\nВыберите действие:",
+                reply_markup=main_menu_keyboard()
+            )
+        else:
+            await update.message.reply_text(
+                f"👋 Вы уже авторизованы как {user_label(uid)}.\n\nВыберите действие:",
+                reply_markup=main_menu_keyboard()
+            )
+        return
+
+    context.user_data["auth_step"] = "plot"
+    await update.message.reply_text("Введите номер вашего участка:")
+
+
+async def handle_auth_plot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    plot = update.message.text.strip()
+    if not plot:
+        await update.message.reply_text("Номер участка не может быть пустым. Введите номер:")
+        return
+    context.user_data["auth_plot"] = plot
+    context.user_data["auth_step"] = "name"
+    await update.message.reply_text(f"Участок {plot}. Теперь введите ваше имя:")
+
+
+async def handle_auth_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    name = update.message.text.strip() or "без имени"
+    plot = context.user_data.pop("auth_plot")
+    context.user_data.pop("auth_step", None)
+    users[uid] = {"plot": plot, "name": name}
+
+    slot, _ = find_booking_by_plot(plot)
+    if slot:
+        date_str = reminder_date if reminder_date else "дата не указана"
+        await update.message.reply_text(
+            f"✅ Авторизация: уч. {plot} ({name}).\n\n"
+            f"📌 У вас уже есть запись: {date_str}, {slot}\n\nВыберите действие:",
+            reply_markup=main_menu_keyboard()
+        )
+    else:
+        await update.message.reply_text(
+            f"✅ Авторизация: уч. {plot} ({name}).\n\nВыберите действие:",
+            reply_markup=main_menu_keyboard()
+        )
 
 
 # ---------- меню пользователя ----------
@@ -175,6 +240,10 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data = query.data
     uid = query.from_user.id
+
+    if uid not in users and not is_admin(uid):
+        await query.edit_message_text("Сначала авторизуйтесь: /start")
+        return
 
     if data == "menu:main":
         await query.edit_message_text(
@@ -189,20 +258,26 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("⏰ Выберите время:", reply_markup=slots_keyboard())
 
     elif data == "menu:my":
-        slot = user_slot.get(uid)
+        u = users.get(uid)
+        if not u:
+            await query.edit_message_text("У вас нет авторизации. /start")
+            return
+        slot, booking = find_booking_by_plot(u["plot"])
         if not slot:
             await query.edit_message_text("У вас нет активной записи.", reply_markup=back_keyboard("menu:main"))
             return
-        me = next((p for p in bookings[slot] if p["user_id"] == uid), None)
-        plot = me["plot"] if me else "?"
         date_str = reminder_date if reminder_date else "дата не указана"
         await query.edit_message_text(
-            f"📌 Ваша запись:\nДата: {date_str}\nВремя: {slot}\nУчасток: {plot}",
+            f"📌 Ваша запись:\nДата: {date_str}\nВремя: {slot}\nУчасток: {booking['plot']}\nИмя: {booking['name']}",
             reply_markup=back_keyboard("menu:main")
         )
 
     elif data == "menu:cancel":
-        slot = user_slot.get(uid)
+        u = users.get(uid)
+        if not u:
+            await query.edit_message_text("У вас нет авторизации. /start")
+            return
+        slot, _ = find_booking_by_plot(u["plot"])
         if not slot:
             await query.edit_message_text("У вас нет активной записи.", reply_markup=back_keyboard("menu:main"))
             return
@@ -216,7 +291,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not booking_enabled and not is_admin(uid):
             await query.edit_message_text(CLOSED_TEXT, reply_markup=back_keyboard("menu:main"))
             return
-        slot = user_slot.get(uid)
+        u = users.get(uid)
+        if not u:
+            await query.edit_message_text("У вас нет авторизации. /start")
+            return
+        slot, _ = find_booking_by_plot(u["plot"])
         if not slot:
             await query.edit_message_text("У вас нет активной записи.", reply_markup=back_keyboard("menu:main"))
             return
@@ -240,7 +319,7 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if people:
             lines.append("\nЗаписанные участки:")
             for p in people:
-                lines.append(f"• уч. {p['plot']}")
+                lines.append(f"• уч. {p['plot']} — {p['name']}")
         else:
             lines.append("\nПока никто не записан.")
         await query.edit_message_text("\n".join(lines), reply_markup=slot_view_keyboard(slot))
@@ -249,17 +328,40 @@ async def slot_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if not booking_enabled and not is_admin(uid):
             await query.edit_message_text(CLOSED_TEXT, reply_markup=back_keyboard("menu:main"))
             return
+        if uid not in users and not is_admin(uid):
+            await query.edit_message_text("Сначала авторизуйтесь: /start")
+            return
         slot = data.split(":", 1)[1]
         if len(bookings[slot]) >= MAX_PER_SLOT:
             await query.answer("На это время мест нет", show_alert=True)
             return
-        context.user_data["slot"] = slot
-        context.user_data.pop("admin_slot", None)
-        context.user_data.pop("admin_step", None)
-        context.user_data.pop("waiting_date", None)
+
+        if is_admin(uid):
+            # админ может записать другого
+            context.user_data["admin_slot"] = slot
+            context.user_data["admin_step"] = "plot"
+            await query.edit_message_text(
+                f"Вы выбрали {slot}.\nВведите номер участка:",
+                reply_markup=back_keyboard("menu:book")
+            )
+            return
+
+        u = users[uid]
+        plot = u["plot"]
+        name = u["name"]
+        # проверка: нет ли уже записи на этот участок
+        old_slot, _ = find_booking_by_plot(plot)
+        if old_slot:
+            await query.edit_message_text(
+                f"У вас уже есть запись на {old_slot}. Используйте «Изменить» или «Отменить».",
+                reply_markup=back_keyboard("menu:main")
+            )
+            return
+
+        bookings[slot].append({"user_id": uid, "name": name, "plot": plot})
         await query.edit_message_text(
-            f"Вы выбрали {slot}.\nВведите номер участка:",
-            reply_markup=back_keyboard("menu:book")
+            f"✅ Записано: {slot}, уч. {plot} ({name})",
+            reply_markup=back_keyboard("menu:main")
         )
 
 
@@ -268,13 +370,21 @@ async def cancel_yes_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
     uid = query.from_user.id
     slot = query.data.split(":", 1)[1]
-    if user_slot.get(uid) != slot:
-        await query.edit_message_text("У вас нет записи на это время.")
+
+    u = users.get(uid)
+    if not u:
+        await query.edit_message_text("У вас нет авторизации.")
         return
-    bookings[slot] = [p for p in bookings[slot] if p["user_id"] != uid]
-    del user_slot[uid]
+
+    # ищем запись по участку (не по user_id — важно для записей от админа)
+    old_slot, booking = find_booking_by_plot(u["plot"])
+    if not old_slot:
+        await query.edit_message_text("У вас нет записи.")
+        return
+
+    bookings[old_slot] = [p for p in bookings[old_slot] if p["plot"] != u["plot"]]
     await query.edit_message_text(
-        f"✅ Запись на {slot} отменена.",
+        f"✅ Запись на {old_slot} отменена.",
         reply_markup=back_keyboard("menu:main")
     )
 
@@ -293,8 +403,13 @@ async def resched_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(CLOSED_TEXT, reply_markup=back_keyboard("menu:main"))
         return
 
+    u = users.get(uid)
+    if not u:
+        await query.edit_message_text("У вас нет авторизации.")
+        return
+
     new_slot = data.split(":", 1)[1]
-    old_slot = user_slot.get(uid)
+    old_slot, booking = find_booking_by_plot(u["plot"])
     if not old_slot:
         await query.edit_message_text("У вас нет активной записи.")
         return
@@ -302,14 +417,8 @@ async def resched_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("На это время мест нет", show_alert=True)
         return
 
-    me = next((p for p in bookings[old_slot] if p["user_id"] == uid), None)
-    if not me:
-        await query.edit_message_text("У вас нет активной записи.")
-        return
-
-    bookings[old_slot] = [p for p in bookings[old_slot] if p["user_id"] != uid]
-    bookings[new_slot].append(me)
-    user_slot[uid] = new_slot
+    bookings[old_slot] = [p for p in bookings[old_slot] if p["plot"] != u["plot"]]
+    bookings[new_slot].append(booking)
     await query.edit_message_text(
         f"✅ Запись перенесена на {new_slot}.",
         reply_markup=back_keyboard("menu:main")
@@ -321,7 +430,17 @@ async def resched_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
-    # 1) админ записывает другого — шаг 2: имя
+    # 1) авторизация: шаг участок
+    if context.user_data.get("auth_step") == "plot":
+        await handle_auth_plot(update, context)
+        return
+
+    # 2) авторизация: шаг имя
+    if context.user_data.get("auth_step") == "name":
+        await handle_auth_name(update, context)
+        return
+
+    # 3) админ записывает другого — шаг 2: имя
     if context.user_data.get("admin_step") == "name":
         slot = context.user_data["admin_slot"]
         plot = context.user_data["admin_plot"]
@@ -336,7 +455,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 2) админ записывает другого — шаг 1: участок
+    # 4) админ записывает другого — шаг 1: участок
     if context.user_data.get("admin_step") == "plot":
         slot = context.user_data["admin_slot"]
         plot = update.message.text.strip()
@@ -353,7 +472,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Теперь введите имя человека:")
         return
 
-    # 3) админ вводит дату
+    # 5) админ вводит дату
     if context.user_data.get("waiting_date"):
         if not is_admin(uid):
             context.user_data["waiting_date"] = False
@@ -373,35 +492,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # 4) обычный ввод номера участка
-    slot = context.user_data.get("slot")
-    if not slot:
-        await update.message.reply_text("Сначала выберите время через /start")
-        return
-
-    if not booking_enabled and not is_admin(uid):
-        context.user_data["slot"] = None
-        await update.message.reply_text(CLOSED_TEXT)
-        return
-
-    plot = update.message.text.strip()
-
-    if len(bookings[slot]) >= MAX_PER_SLOT:
-        await update.message.reply_text("❌ Время уже заполнено. Выберите другое /start")
-        context.user_data["slot"] = None
-        return
-
-    if uid in user_slot:
-        await update.message.reply_text(
-            f"У вас уже есть запись на {user_slot[uid]}. Используйте меню «Изменить» или «Отменить»."
-        )
-        context.user_data["slot"] = None
-        return
-
-    bookings[slot].append({"user_id": uid, "name": update.effective_user.full_name, "plot": plot})
-    user_slot[uid] = slot
-    context.user_data["slot"] = None
-    await update.message.reply_text(f"✅ Записано: {slot}, участок {plot}")
+    await update.message.reply_text("Используйте /start для входа в меню.")
 
 
 # ---------- админ ----------
@@ -432,7 +523,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         if data == "adm:menu":
-            for k in ("admin_slot", "admin_plot", "admin_step", "waiting_date", "slot"):
+            for k in ("admin_slot", "admin_plot", "admin_step", "waiting_date", "slot", "auth_step", "auth_plot"):
                 context.user_data.pop(k, None)
             await query.edit_message_text("👑 Админ-меню:", reply_markup=admin_keyboard())
 
@@ -490,14 +581,11 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         elif data.startswith("adm_del:"):
-            # формат: adm_del:<slot>:<idx>, где slot может содержать ':'
             rest = data[len("adm_del:"):]
             slot, idx_str = rest.rsplit(":", 1)
             idx = int(idx_str)
             if 0 <= idx < len(bookings[slot]):
                 removed = bookings[slot].pop(idx)
-                if removed["user_id"] != -1 and user_slot.get(removed["user_id"]) == slot:
-                    del user_slot[removed["user_id"]]
                 await query.answer(f"Запись уч. {removed['plot']} отменена")
             else:
                 await query.answer("Запись уже не найдена", show_alert=True)
@@ -566,7 +654,7 @@ async def send_reminders(context: ContextTypes.DEFAULT_TYPE):
     reminder_sent_on = today_str
 
     text = f"⏰ Напоминание: завтра ({reminder_date}) день открытых дверей. Не забудьте!"
-    for uid in list(user_slot.keys()):
+    for uid in list(users.keys()):
         try:
             await context.bot.send_message(chat_id=uid, text=text)
         except Exception as e:
